@@ -88,6 +88,15 @@ pub enum Msg {
     /// Data that should be written to the PTY.
     Input(Cow<'static, [u8]>),
 
+    /// The owner's answer to a query the parser could not answer itself
+    /// (see `Crosswords::ui_query_sent`), or a reply the terminal routed
+    /// through the owner behind such a query (a `PtyWrite` event),
+    /// written like `Input`. Once it is queued the writer thread tells
+    /// the terminal one more of those is settled, so once the owner has
+    /// passed back everything the replies take the direct path again.
+    /// Empty when the owner declined to answer.
+    Reply(Cow<'static, [u8]>),
+
     #[allow(dead_code)]
     Shutdown,
 
@@ -109,9 +118,11 @@ pub enum ClickState {
 /// - `Noop` — no terminal-side change worth rendering for
 /// - `Full` — global state changed (resize, palette, mode flip),
 ///   force a full rebuild even if no individual row is dirty
-/// - `Partial` — at least one row's content changed; the snapshot's
-///   per-row dirty bits identify which rows
-/// - `CursorOnly` — cursor moved/blinked, no cell content changed
+/// - `Partial`: at least one row's content changed, or the cursor
+///   moved (its row and the row it left shape differently, so both
+///   are marked); the snapshot's per-row dirty bits identify which rows
+/// - `CursorOnly`: the cursor blinked or the window focus changed;
+///   set by the UI, never by the terminal, and no row is rebuilt
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TerminalDamage {
     /// Nothing changed — skip rendering entirely
@@ -121,7 +132,7 @@ pub enum TerminalDamage {
     Full,
     /// At least one row changed; consult per-row dirty bits
     Partial,
-    /// Only the cursor position has changed
+    /// Only the cursor's visibility changed: a blink, a focus change
     CursorOnly,
 }
 
@@ -132,7 +143,9 @@ pub enum RioEvent {
     PrepareUpdateConfig,
     /// New terminal content available.
     Render,
-    /// New terminal content available per route.
+    /// A render asked for by a change made outside the parser on one
+    /// route, a viewport scroll or a selection; what the parser changes
+    /// is announced by the PTY thread's `TerminalDamaged` instead.
     RenderRoute(usize),
     /// Terminal content changed — lightweight notification (no damage payload).
     /// Damage stays in the terminal; renderer extracts it when it locks.
@@ -164,6 +177,19 @@ pub enum RioEvent {
     GlyphProtocolQuery {
         route_id: usize,
         cp: u32,
+    },
+    /// A `q;grapheme=` request (spec §5.3) arrived from the PTY in
+    /// `route_id`. `one_cell` is the terminal's half of the answer:
+    /// whether the cluster, printed at the cursor in the current mode,
+    /// lands in a single cell. The frontend adds the font half, by
+    /// resolving and shaping the cluster the way the grid draws it,
+    /// and passes the reply back as the answer to a query only it can
+    /// answer, which lowers the fence the query raised. Only sent
+    /// when the session opted in with `set_glyph_grapheme_query`.
+    GlyphProtocolGraphemeQuery {
+        route_id: usize,
+        cps: Vec<char>,
+        one_cell: bool,
     },
     Paste,
     Copy(String),
@@ -244,6 +270,15 @@ pub enum RioEvent {
     /// CSI / OSC reply bytes land on the shell that asked for them
     /// even if the user focuses a different split mid-flight.
     PtyWrite(usize, String),
+
+    /// The program on `route_id` just enabled focus events (DECSET 1004)
+    /// and is owed the current state, `focused` at the time. A host that
+    /// also writes its own focus reports answers with
+    /// `Crosswords::focus_report()` read under the terminal lock and
+    /// written on the same path as those reports, so the two can never
+    /// reach the program out of order; one that handles events
+    /// synchronously under the lock can use `focused` as is.
+    FocusReport(usize, bool),
 
     /// Request to write the text area size to the PTY of `route_id`.
     TextAreaSizeRequest(
@@ -328,6 +363,9 @@ impl Debug for RioEvent {
             RioEvent::PtyWrite(route_id, text) => {
                 write!(f, "PtyWrite(route={route_id}, {text})")
             }
+            RioEvent::FocusReport(route_id, focused) => {
+                write!(f, "FocusReport(route={route_id}, focused={focused})")
+            }
             RioEvent::Title(route_id, title) => {
                 write!(f, "Title route {route_id} ({title})")
             }
@@ -367,6 +405,16 @@ impl Debug for RioEvent {
             }
             RioEvent::GlyphProtocolQuery { route_id, cp } => {
                 write!(f, "GlyphProtocolQuery route {route_id} cp {cp:#x}")
+            }
+            RioEvent::GlyphProtocolGraphemeQuery {
+                route_id,
+                cps,
+                one_cell,
+            } => {
+                write!(
+                    f,
+                    "GlyphProtocolGraphemeQuery route {route_id} cps {cps:?} one_cell {one_cell}"
+                )
             }
             RioEvent::Scroll(scroll) => write!(f, "Scroll {scroll:?}"),
             RioEvent::Bell(route_id) => write!(f, "Bell route {route_id}"),

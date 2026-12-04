@@ -10,6 +10,14 @@ pub use key::{
 pub use render_state::{
     ImageLayer, ImagePlacement, ImageProtocol, RenderState, ViewportSelection,
 };
+/// What a host that draws Glyph Protocol glyphs needs: the registry's
+/// entries, their placement (§8.5), and the `glyf` and `vg` decoders.
+#[cfg(feature = "graphics")]
+pub use rio_graphics::{
+    glyph::{glyf_decode, glyph_registry},
+    glyph_layout, glyph_vector,
+};
+pub use rio_vt::ansi::glyph_protocol::GlyphFormat;
 pub use rio_vt::clipboard::ClipboardType;
 pub use rio_vt::config::colors::term::TermColors;
 pub use rio_vt::config::colors::{AnsiColor, ColorRgb, NamedColor};
@@ -25,7 +33,7 @@ pub use rio_vt::ansi::CursorShape;
 pub use rio_vt::crosswords::pos::Side;
 use rio_vt::crosswords::pos::{Column as PosColumn, Line, Pos};
 use rio_vt::crosswords::{Crosswords, Mode};
-use rio_vt::event::sync::FairMutex;
+use rio_vt::event::sync::TerminalLock;
 #[cfg(feature = "pty")]
 use rio_vt::event::Msg;
 #[cfg(feature = "pty")]
@@ -157,6 +165,19 @@ pub trait MaybeSendSync {}
 impl<T> MaybeSendSync for T {}
 
 pub trait SurfaceDelegate: MaybeSendSync + 'static {
+    /// The surface changed, and a [`RenderState::update`] would show it.
+    ///
+    /// It may not be repeated for later output until the next `update` of
+    /// the surface. A host that keeps its own "needs render" flag clears it
+    /// before calling `update`, not after: a wakeup that lands between the
+    /// update and the clear would otherwise be lost, and with it the output
+    /// that follows.
+    ///
+    /// Called with the surface's terminal locked, on librio's reader thread
+    /// or from inside any surface call that changes what is shown, such as
+    /// [`Surface::inject_output`], [`Surface::resize`] or [`Surface::scroll`].
+    /// Only flag or schedule work here; calling back into the surface
+    /// deadlocks.
     fn wakeup(&self, surface: SurfaceId);
     fn action(&self, _surface: SurfaceId, _action: Action) {}
     fn clipboard_write(&self, _surface: SurfaceId, _kind: ClipboardType, _text: String) {}
@@ -169,10 +190,32 @@ pub trait SurfaceDelegate: MaybeSendSync + 'static {
     fn handles_program_status(&self) -> bool {
         false
     }
+    /// The Glyph Protocol payload formats this delegate draws. Read once
+    /// per surface at creation. Programs are offered exactly these, and
+    /// what they register is read with [`RenderState::glyph_version`]
+    /// and [`Surface::glyph`]. None by default, which leaves the
+    /// protocol off: a program probing for it gets no answer, as from a
+    /// terminal without it. Needs the `graphics` feature, which stores
+    /// registrations.
+    fn glyph_formats(&self) -> &'static [GlyphFormat] {
+        &[]
+    }
+    /// A program asked what draws `cp` (Glyph Protocol `q`). Only called
+    /// for a delegate that draws some format, and like [`Self::wakeup`]
+    /// with the terminal locked, so the only surface call allowed here is
+    /// [`Surface::glyph_query_reply`]. Answer with it once per query, in
+    /// order: right here, or later from any thread when looking the
+    /// codepoint up in the fonts is slow. Replies the terminal makes
+    /// after the query wait for that answer, so the program gets them in
+    /// the order it asked; a query never answered holds them forever.
+    fn glyph_query(&self, _surface: SurfaceId, _cp: u32) {}
     /// Bytes the terminal wants delivered to the child process. Only called
     /// on non-`pty` builds, where the host owns the transport (a WebSocket
     /// to a real shell, an in-page demo interpreter, ...); with a PTY the
-    /// bytes go straight to it and this never fires.
+    /// bytes go straight to it and this never fires. Called with the
+    /// terminal locked, or from inside [`Surface::glyph_query_reply`]
+    /// while it keeps the replies in order, so only hand the bytes on
+    /// here; calling back into the surface deadlocks.
     fn output(&self, _surface: SurfaceId, _bytes: &[u8]) {}
 }
 
@@ -203,7 +246,7 @@ impl Default for InlineImageStore {
 impl InlineImageStore {
     /// Every write is one insert or remove, so a thread that panicked
     /// while holding the lock left the map whole: a poisoned lock is
-    /// taken all the same rather than taking the PTY thread down.
+    /// taken all the same rather than taking a PTY thread down.
     pub(crate) fn lock(
         &self,
     ) -> std::sync::MutexGuard<
@@ -222,11 +265,27 @@ impl InlineImageStore {
 
 pub(crate) type InlineImages = Arc<InlineImageStore>;
 
+/// What goes to the terminal behind a glyph query the host has yet to
+/// answer, in request order. The front is always a query.
+#[cfg(feature = "graphics")]
+enum Held {
+    Query(u32),
+    Reply(Cow<'static, [u8]>),
+}
+
+#[cfg(feature = "graphics")]
+type HeldReplies = Arc<std::sync::Mutex<std::collections::VecDeque<Held>>>;
+
 #[derive(Clone)]
 pub(crate) struct Listener {
     surface_id: SurfaceId,
     delegate: Arc<dyn SurfaceDelegate>,
     inline_images: InlineImages,
+    /// The delegate answers glyph queries: it draws some format.
+    #[cfg(feature = "graphics")]
+    glyph_queries: bool,
+    #[cfg(feature = "graphics")]
+    held: HeldReplies,
     #[cfg(feature = "pty")]
     pty_writer: Arc<Mutex<Option<corcovado::channel::Sender<Msg>>>>,
 }
@@ -267,13 +326,33 @@ impl Listener {
             RioEvent::ClipboardStore(kind, text) => {
                 self.delegate.clipboard_write(self.surface_id, kind, text);
             }
+            // A reply the terminal routed through here, behind a query
+            // only the owner answers; passed back as an answer so the
+            // terminal knows when it has every one of them.
             RioEvent::PtyWrite(_, text) => {
-                #[cfg(feature = "pty")]
-                if let Some(channel) = self.pty_writer.lock().unwrap().as_ref() {
-                    let _ = channel.send(Msg::Input(Cow::Owned(text.into_bytes())));
-                }
-                #[cfg(not(feature = "pty"))]
-                self.delegate.output(self.surface_id, text.as_bytes());
+                self.pass_back(Cow::Owned(text.into_bytes()));
+            }
+            #[cfg(feature = "graphics")]
+            RioEvent::GlyphProtocolQuery { cp, .. } if self.glyph_queries => {
+                self.held.lock().unwrap().push_back(Held::Query(cp));
+                self.delegate.glyph_query(self.surface_id, cp);
+            }
+            // Not answered here. The terminal is told the query is
+            // settled, so the replies behind it take the direct path.
+            RioEvent::ColorRequest(..)
+            | RioEvent::TextAreaSizeRequest(..)
+            | RioEvent::ClipboardLoad(..)
+            | RioEvent::GlyphProtocolQuery { .. }
+            | RioEvent::GlyphProtocolGraphemeQuery { .. } => {
+                self.pass_back(Cow::Borrowed(&[]));
+            }
+            // Delivered under the terminal lock, from the parser, so the
+            // state is current and this orders with `Surface::set_focus`,
+            // which also writes under the lock.
+            RioEvent::FocusReport(_, focused) => {
+                self.write_to_child(Cow::Borrowed(
+                    rio_vt::crosswords::focus_report(focused).as_bytes(),
+                ));
             }
             RioEvent::CloseTerminal(_) | RioEvent::Exit => {
                 self.delegate.close_surface(self.surface_id);
@@ -317,6 +396,50 @@ impl Listener {
                 );
             }
             _ => {}
+        }
+    }
+}
+
+impl Listener {
+    /// Bytes the terminal wants the child to see: the PTY on `pty` builds,
+    /// the delegate otherwise.
+    fn write_to_child(&self, bytes: Cow<'static, [u8]>) {
+        #[cfg(feature = "pty")]
+        if let Some(channel) = self.pty_writer.lock().unwrap().as_ref() {
+            let _ = channel.send(Msg::Input(bytes));
+        }
+        #[cfg(not(feature = "pty"))]
+        self.delegate.output(self.surface_id, &bytes);
+    }
+
+    /// A query from the program that this embedding does not answer.
+    /// An answer, a decline (no bytes) or a routed reply going back to
+    /// the terminal: the PTY's writer settles one fenced item with it
+    /// on `pty` builds, the delegate gets the bytes otherwise.
+    fn pass_back(&self, bytes: Cow<'static, [u8]>) {
+        #[cfg(feature = "graphics")]
+        {
+            let mut held = self.held.lock().unwrap();
+            if !held.is_empty() {
+                held.push_back(Held::Reply(bytes));
+                return;
+            }
+            self.deliver(bytes);
+        }
+        #[cfg(not(feature = "graphics"))]
+        self.deliver(bytes);
+    }
+
+    /// Hand one answer or reply to the terminal, now. Callers hold
+    /// `held`, so a reply can't overtake one held behind a query.
+    fn deliver(&self, bytes: Cow<'static, [u8]>) {
+        #[cfg(feature = "pty")]
+        if let Some(channel) = self.pty_writer.lock().unwrap().as_ref() {
+            let _ = channel.send(Msg::Reply(bytes));
+        }
+        #[cfg(not(feature = "pty"))]
+        if !bytes.is_empty() {
+            self.delegate.output(self.surface_id, &bytes);
         }
     }
 }
@@ -371,11 +494,43 @@ impl Engine {
         }
     }
 
+    /// A surface running the shell `desc` names, or the user's login
+    /// shell, on a new pty. Without the `pty` feature the host carries
+    /// the bytes instead, and `desc`'s shell, args and working_dir are
+    /// unused.
     pub fn create_surface(
         &self,
         desc: &SurfaceDesc,
     ) -> Result<Surface, Box<dyn Error + Send + Sync>> {
+        #[cfg(feature = "pty")]
+        return Surface::new(self, desc, spawn_pty(desc)?);
+        #[cfg(not(feature = "pty"))]
         Surface::new(self, desc)
+    }
+
+    /// A surface over a pty master the host already holds, instead of a
+    /// spawned shell, like foot's `--pty`. `desc`'s shell, args and
+    /// working_dir are unused. Nothing of ours runs on it, so nothing is
+    /// signaled or reaped and [`Surface::child_pid`] is 0, and the
+    /// surface ends when the other side closes: once no process holds
+    /// the slave, which on Linux includes one that has never been
+    /// opened. Anything but a pty master is refused. The descriptor is
+    /// made nonblocking, which a duplicate the host keeps shares, and
+    /// closed on failure.
+    #[cfg(all(feature = "pty", not(target_os = "windows")))]
+    pub fn adopt_surface(
+        &self,
+        desc: &SurfaceDesc,
+        main: std::os::fd::OwnedFd,
+    ) -> Result<Surface, Box<dyn Error + Send + Sync>> {
+        let pty = teletypewriter::create_pty_from_fd(
+            main,
+            desc.cols,
+            desc.rows,
+            desc.pixel_width,
+            desc.pixel_height,
+        )?;
+        Surface::new(self, desc, pty)
     }
 }
 
@@ -426,8 +581,15 @@ fn trailing_url_punctuation(text: &str) -> usize {
 
 pub struct Surface {
     id: SurfaceId,
+    /// The terminal's glyph registry, when the delegate draws glyphs;
+    /// see [`Surface::glyph`].
+    #[cfg(feature = "graphics")]
+    glyphs: Option<rio_graphics::glyph::glyph_registry::GlyphRegistry>,
+    /// Delivers the glyph query answers and the replies held behind them.
+    #[cfg(feature = "graphics")]
+    replies: Listener,
     alt_is_meta: std::sync::atomic::AtomicBool,
-    terminal: Arc<FairMutex<Crosswords<Listener>>>,
+    terminal: Arc<TerminalLock<Crosswords<Listener>>>,
     /// Compiled URL detector, built on first hover. Hit-testing runs per
     /// pointer event, so the four lazy DFAs must not be rebuilt each time.
     url_regex: std::sync::Mutex<Option<rio_vt::crosswords::search::RegexSearch>>,
@@ -438,6 +600,9 @@ pub struct Surface {
     processor: std::sync::Mutex<Option<rio_vt::performer::handler::Processor>>,
     /// Sixel/iTerm2 pixels for the render states to read.
     inline_images: InlineImages,
+    /// Whether the host breaks shaping runs at the cursor cell; read by
+    /// the render states to mark the rows a cursor move reshapes.
+    cursor_shaping_break: Arc<std::sync::atomic::AtomicBool>,
     /// Non-pty transport: `write` hands the bytes to the delegate instead
     /// of a PTY channel.
     #[cfg(not(feature = "pty"))]
@@ -501,22 +666,90 @@ fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+/// A pty with the shell `desc` names, or the user's login shell.
+#[cfg(feature = "pty")]
+fn spawn_pty(desc: &SurfaceDesc) -> std::io::Result<teletypewriter::Pty> {
+    // No shell in the descriptor means "whatever the user's default is",
+    // which teletypewriter resolves (and starts as a login shell).
+    let shell = desc.shell.as_deref();
+
+    // The child inherits the host process's environment, which for GUI
+    // hosts has no TERM at all (or a stale one). Resolve it the way rio
+    // does: prefer rio's terminfo when it's installed, else fall back to
+    // the universally known xterm-256color so local prompts and remote
+    // ssh sessions both keep working.
+    #[cfg(not(target_os = "windows"))]
+    {
+        let terminfo = match (
+            teletypewriter::terminfo_exists("xterm-rio"),
+            teletypewriter::terminfo_exists("rio"),
+        ) {
+            (true, _) => "xterm-rio",
+            (false, true) => "rio",
+            (false, false) => "xterm-256color",
+        };
+        let env = vec![
+            ("TERM".to_string(), terminfo.to_string()),
+            ("COLORTERM".to_string(), "truecolor".to_string()),
+        ];
+        create_pty_with_spawn(
+            shell,
+            desc.args.clone(),
+            &desc.working_dir,
+            Some(env),
+            desc.cols,
+            desc.rows,
+            desc.pixel_width,
+            desc.pixel_height,
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    create_pty(
+        shell,
+        desc.args.clone(),
+        &desc.working_dir,
+        None,
+        desc.cols,
+        desc.rows,
+    )
+}
+
 impl Surface {
+    /// A surface over `pty`, which librio reads and writes on its own
+    /// threads: [`Engine::create_surface`] spawns it and
+    /// [`Engine::adopt_surface`] wraps the host's. Without the `pty`
+    /// feature the host carries the bytes: it feeds the program's output
+    /// with [`Surface::inject_output`] and gets the terminal's through
+    /// [`SurfaceDelegate::output`].
     fn new(
         engine: &Engine,
         desc: &SurfaceDesc,
+        #[cfg(feature = "pty")] pty: teletypewriter::Pty,
     ) -> Result<Surface, Box<dyn Error + Send + Sync>> {
         let id = engine.next_surface_id.fetch_add(1, Ordering::SeqCst);
         #[cfg(feature = "pty")]
         let pty_writer = Arc::new(Mutex::new(None));
         let inline_images = InlineImages::default();
+        // Without `graphics` nothing stores a registration to draw.
+        let glyph_formats = if cfg!(feature = "graphics") {
+            engine.delegate.glyph_formats()
+        } else {
+            &[]
+        };
         let listener = Listener {
             surface_id: id,
             delegate: engine.delegate.clone(),
             inline_images: inline_images.clone(),
+            #[cfg(feature = "graphics")]
+            glyph_queries: !glyph_formats.is_empty(),
+            #[cfg(feature = "graphics")]
+            held: HeldReplies::default(),
             #[cfg(feature = "pty")]
             pty_writer: pty_writer.clone(),
         };
+        #[cfg(feature = "graphics")]
+        let replies = listener.clone();
 
         let mut terminal = Crosswords::new(
             GridSize::new(
@@ -532,77 +765,43 @@ impl Surface {
             desc.scrollback,
         );
         terminal.set_program_status_enabled(engine.delegate.handles_program_status());
+        terminal.set_glyph_formats(glyph_formats);
+        // Made now so the surface holds it; a full reset empties it in
+        // place.
+        #[cfg(feature = "graphics")]
+        let glyphs = (!glyph_formats.is_empty()).then(|| {
+            terminal
+                .glyph_registry
+                .get_or_insert_with(Default::default)
+                .clone()
+        });
         // On wasm the delegate (and so the whole graph) is single-threaded
         // by design; Arc stays because the pty build shares it with the IO
         // thread and the API is one type on every target.
         #[allow(clippy::arc_with_non_send_sync)]
-        let terminal = Arc::new(FairMutex::new(terminal));
+        let terminal = Arc::new(TerminalLock::new(terminal));
 
         #[cfg(not(feature = "pty"))]
         {
             Ok(Surface {
                 id,
+                #[cfg(feature = "graphics")]
+                glyphs,
+                #[cfg(feature = "graphics")]
+                replies,
                 // Terminals default alt to meta; the host may override it.
                 alt_is_meta: std::sync::atomic::AtomicBool::new(true),
                 terminal,
                 url_regex: std::sync::Mutex::new(None),
                 processor: std::sync::Mutex::new(None),
                 inline_images,
+                cursor_shaping_break: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 delegate: engine.delegate.clone(),
             })
         }
 
         #[cfg(feature = "pty")]
         {
-            // No shell in the descriptor means "whatever the user's default is",
-            // which teletypewriter resolves (and starts as a login shell).
-            let shell = desc.shell.as_deref();
-
-            // The child inherits the host process's environment, which for GUI
-            // hosts has no TERM at all (or a stale one). Resolve it the way rio
-            // does: prefer rio's terminfo when it's installed, else fall back to
-            // the universally known xterm-256color so local prompts and remote
-            // ssh sessions both keep working.
-            #[cfg(not(target_os = "windows"))]
-            let env = {
-                let terminfo = match (
-                    teletypewriter::terminfo_exists("xterm-rio"),
-                    teletypewriter::terminfo_exists("rio"),
-                ) {
-                    (true, _) => "xterm-rio",
-                    (false, true) => "rio",
-                    (false, false) => "xterm-256color",
-                };
-                Some(vec![
-                    ("TERM".to_string(), terminfo.to_string()),
-                    ("COLORTERM".to_string(), "truecolor".to_string()),
-                ])
-            };
-
-            #[cfg(not(target_os = "windows"))]
-            let pty = create_pty_with_spawn(
-                shell,
-                desc.args.clone(),
-                &desc.working_dir,
-                env,
-                desc.cols,
-                desc.rows,
-                desc.pixel_width,
-                desc.pixel_height,
-            )
-            .map_err(|err| Box::new(err) as Box<dyn Error + Send + Sync>)?;
-
-            #[cfg(target_os = "windows")]
-            let pty = create_pty(
-                shell,
-                desc.args.clone(),
-                &desc.working_dir,
-                None,
-                desc.cols,
-                desc.rows,
-            )
-            .map_err(|err| Box::new(err) as Box<dyn Error + Send + Sync>)?;
-
             #[cfg(not(target_os = "windows"))]
             let shell_pid = *pty.child.pid.clone() as u32;
             #[cfg(target_os = "windows")]
@@ -626,12 +825,17 @@ impl Surface {
 
             Ok(Surface {
                 id,
+                #[cfg(feature = "graphics")]
+                glyphs,
+                #[cfg(feature = "graphics")]
+                replies,
                 // Terminals default alt to meta; the host may override it.
                 alt_is_meta: std::sync::atomic::AtomicBool::new(true),
                 terminal,
                 url_regex: std::sync::Mutex::new(None),
                 processor: std::sync::Mutex::new(None),
                 inline_images,
+                cursor_shaping_break: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 channel,
                 shell_pid,
                 #[cfg(not(target_os = "windows"))]
@@ -661,6 +865,57 @@ impl Surface {
                 term.selection = None;
             }
         }
+        self.send(bytes);
+    }
+
+    /// The Glyph Protocol registration a cell was printed with, by the
+    /// version [`RenderState::glyph_version`] gives for it. A cell keeps
+    /// that registration (spec §6.3): registering or clearing the
+    /// codepoint again changes only text printed afterwards, and doesn't
+    /// damage the screen. A version always means the same glyph, so it
+    /// can key a raster cache; versions are unique within one surface.
+    /// `None` without a delegate that draws glyphs, or once no cell
+    /// shows the registration any more. This reads the registry under
+    /// its lock and clones the entry, so look a version up once and
+    /// cache what it draws, not once per cell and frame.
+    #[cfg(feature = "graphics")]
+    pub fn glyph(
+        &self,
+        version: u32,
+    ) -> Option<rio_graphics::glyph::glyph_registry::RegisteredGlyph> {
+        self.glyphs.as_ref()?.get_version(version)
+    }
+
+    /// Answer the oldest unanswered [`SurfaceDelegate::glyph_query`]:
+    /// `system` says whether the host's fonts cover its codepoint, and
+    /// whether a program registered it is filled in here. The replies
+    /// the terminal made after the query follow it. Returns `false`, and
+    /// sends nothing, when no query is waiting.
+    #[cfg(feature = "graphics")]
+    pub fn glyph_query_reply(&self, system: bool) -> bool {
+        use rio_vt::ansi::glyph_protocol::{format_query_response, QueryStatus};
+        let Some(glyphs) = &self.glyphs else {
+            return false;
+        };
+        let mut held = self.replies.held.lock().unwrap();
+        let Some(&Held::Query(cp)) = held.front() else {
+            return false;
+        };
+        held.pop_front();
+        let status = QueryStatus::new(glyphs.contains(cp), system);
+        let answer = format_query_response(cp, status).into_bytes();
+        self.replies.deliver(Cow::Owned(answer));
+        while let Some(Held::Reply(_)) = held.front() {
+            if let Some(Held::Reply(bytes)) = held.pop_front() {
+                self.replies.deliver(bytes);
+            }
+        }
+        true
+    }
+
+    /// Bytes for the child, as they are: the PTY on `pty` builds, the
+    /// delegate otherwise.
+    fn send<B: Into<Cow<'static, [u8]>>>(&self, bytes: B) {
         #[cfg(feature = "pty")]
         let _ = self.channel.send(Msg::Input(bytes.into()));
         #[cfg(not(feature = "pty"))]
@@ -717,6 +972,24 @@ impl Surface {
         self.alt_is_meta.load(Ordering::Relaxed)
     }
 
+    /// Tell the terminal whether this surface has keyboard focus. A change
+    /// is reported to a program that asked for focus events (DECSET 1004)
+    /// as CSI I or CSI O, and a program that enables them is told the
+    /// current state right away; nothing else is sent. A surface starts
+    /// unfocused, and a repeated value is ignored. Call it for window focus
+    /// and for the host's own tab or split switches alike: to the program,
+    /// a surface in a background tab is unfocused. Unlike [`Surface::write`]
+    /// this leaves the view and the selection alone; losing focus must not
+    /// scroll or deselect.
+    pub fn set_focus(&self, focused: bool) {
+        // Written under the lock, like the reply to a program enabling
+        // focus events, so the two cannot cross.
+        let mut terminal = self.terminal.lock();
+        if let Some(report) = terminal.set_focus(focused) {
+            self.send(report.as_bytes());
+        }
+    }
+
     /// Configure the default for grapheme cluster processing (DEC
     /// private mode 2027). On by default; embedders whose renderers
     /// assume legacy wcwidth cell layout can turn it off. Applied
@@ -724,6 +997,18 @@ impl Surface {
     /// still wins at runtime.
     pub fn set_grapheme_clustering(&self, enabled: bool) {
         self.terminal.lock().set_grapheme_clustering(enabled);
+    }
+
+    /// Whether the host breaks shaping runs around the cursor cell, as
+    /// a renderer does so a ligature under the cursor shows its
+    /// characters one by one. When it does, a render state update marks
+    /// the row the cursor left and the row it is on dirty on a cursor
+    /// move, without copying either from the terminal, since neither
+    /// changed. A host that shapes rows the same wherever the cursor is
+    /// turns this off and a cursor move marks no row. On by default.
+    pub fn set_cursor_shaping_break(&self, enabled: bool) {
+        self.cursor_shaping_break
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn key(&self, event: &KeyEvent) -> bool {
@@ -937,6 +1222,7 @@ impl Surface {
         let pos = Pos::new(Line(viewport_line - offset), PosColumn(col));
         term.selection = Some(Selection::new(kind.to_type(), pos, side));
         term.mark_fully_damaged();
+        term.request_render();
     }
 
     pub fn selection_update(&self, viewport_line: i32, col: usize, side: Side) {
@@ -946,6 +1232,7 @@ impl Surface {
         if let Some(selection) = &mut term.selection {
             selection.update(pos, side);
             term.mark_fully_damaged();
+            term.request_render();
         }
     }
 
@@ -953,6 +1240,7 @@ impl Surface {
         let mut term = self.terminal.lock();
         if term.selection.take().is_some() {
             term.mark_fully_damaged();
+            term.request_render();
         }
     }
 
@@ -1178,6 +1466,14 @@ impl Surface {
         let processor = guard.get_or_insert_with(Default::default);
         let mut term = self.terminal.lock();
         processor.advance(&mut *term, bytes);
+        // With a PTY, the replies these bytes produce go to its writer
+        // thread as the parser produces them, in their place among
+        // everything else bound for it; without one they are events.
+        // No PTY thread announces injected bytes; the host that
+        // injected them is told what the reader thread would tell it.
+        if term.peek_damage_event().is_some() {
+            term.request_render();
+        }
     }
 
     /// Plain-text URL under a viewport cell, with the run to underline on
@@ -1292,12 +1588,16 @@ impl Surface {
         term.bounds_to_string(start, end)
     }
 
-    pub(crate) fn terminal(&self) -> Arc<FairMutex<Crosswords<Listener>>> {
+    pub(crate) fn terminal(&self) -> Arc<TerminalLock<Crosswords<Listener>>> {
         self.terminal.clone()
     }
 
     pub(crate) fn inline_images(&self) -> InlineImages {
         self.inline_images.clone()
+    }
+
+    pub(crate) fn cursor_shaping_break(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.cursor_shaping_break.clone()
     }
 }
 
@@ -1342,6 +1642,41 @@ mod tests {
         fn handles_program_status(&self) -> bool {
             true
         }
+    }
+
+    // A selection and injected output change what is shown without a
+    // PTY thread to announce it, so the surface wakes the host itself.
+    #[test]
+    fn selection_and_injected_output_wake_the_host() {
+        let delegate = Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        });
+        let engine = Engine::new(delegate.clone());
+        // A child that prints nothing, so every wakeup counted here is
+        // the surface's own and none comes from a shell prompt.
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "sleep 300".to_string()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+
+        let before = delegate.wakeups.load(Ordering::SeqCst);
+        surface.selection_begin(0, 0, SelectionKind::Simple, Side::Left);
+        assert!(delegate.wakeups.load(Ordering::SeqCst) > before);
+
+        let before = delegate.wakeups.load(Ordering::SeqCst);
+        surface.selection_update(0, 3, Side::Right);
+        assert!(delegate.wakeups.load(Ordering::SeqCst) > before);
+
+        let before = delegate.wakeups.load(Ordering::SeqCst);
+        surface.selection_clear();
+        assert!(delegate.wakeups.load(Ordering::SeqCst) > before);
+
+        let before = delegate.wakeups.load(Ordering::SeqCst);
+        surface.inject_output(b"restored\x1b[2J");
+        assert!(delegate.wakeups.load(Ordering::SeqCst) > before);
     }
 
     // The wheel means different things to different programs. A pager on
@@ -1440,6 +1775,58 @@ mod tests {
 
     fn row_10(state: &RenderState) -> Option<char> {
         state.square(9, 0).map(|sq| sq.c())
+    }
+
+    // A cursor move marks the row the cursor left and the row it is on,
+    // which a shaping break at the cursor changes, without the terminal
+    // copying either. A host that does not break at the cursor says so:
+    // the row shaped around the cursor is marked once more, and a
+    // cursor move then leaves every row clean.
+    #[test]
+    fn the_cursor_shaping_break_decides_whether_a_move_dirties_rows() {
+        let engine = Engine::new(Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        }));
+        // A child that prints nothing, so only injected output and the
+        // cursor touch the rows.
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "sleep 300".to_string()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+        let mut state = RenderState::new(&surface);
+        surface.inject_output(b"ab\r\n\r\ncd\x1b[3;2H");
+        state.update();
+        state.reset_dirty();
+
+        surface.set_cursor_shaping_break(false);
+        state.update();
+        assert!(state.row_dirty(2), "the row shaped around the cursor");
+        assert!(!state.row_dirty(0));
+        state.reset_dirty();
+        surface.inject_output(b"\x1b[1;2H");
+        state.update();
+        assert_eq!(state.cursor(), (0, 1), "line 0, column 1");
+        assert!(
+            !state.row_dirty(0) && !state.row_dirty(2),
+            "no break, no row work"
+        );
+
+        surface.set_cursor_shaping_break(true);
+        surface.inject_output(b"\x1b[3;2H");
+        state.update();
+        assert!(state.row_dirty(2), "the row the cursor is on");
+        assert!(
+            !state.row_dirty(0),
+            "the row it left was shaped without a cursor"
+        );
+        state.reset_dirty();
+        surface.inject_output(b"\x1b[1;2H");
+        state.update();
+        assert!(state.row_dirty(0), "the row the cursor is on");
+        assert!(state.row_dirty(2), "the row the cursor left");
     }
 
     /// Move the active update's last BSU far enough back that it expired.
@@ -1702,6 +2089,42 @@ mod tests {
         assert_eq!(surface.mode_bits() & (1 << 3), 1 << 3);
         surface.inject_output(b"\x1b[?1h\x1b[?1049h\x1b[?1000h");
         assert_eq!(surface.mode_bits(), 0b1111);
+    }
+
+    // Focus reports ride the terminal's reply path, so they reach the PTY
+    // without the typing side effects of write(). The sleeper child never
+    // reads; what lands in the grid is the tty's echo, ^[[I and ^[[O.
+    #[test]
+    fn focus_reports_reach_the_pty_once_per_change() {
+        let surface = quiet_surface(60, 10);
+        let mut state = RenderState::new(&surface);
+        std::thread::sleep(Duration::from_millis(150));
+        // Enabling the mode on an unfocused surface reports ^[[O at once.
+        surface.inject_output(b"\x1b[?1004h");
+
+        // Not a change, a change, a repeat, a change: ^[[I then ^[[O.
+        surface.set_focus(false);
+        surface.set_focus(true);
+        surface.set_focus(true);
+        surface.set_focus(false);
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let text = loop {
+            state.update();
+            let text = (0..state.lines())
+                .map(|i| state.text_row(i))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.matches("^[[O").count() == 2 {
+                break text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "focus reports never echoed: {text:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(text.matches("^[[I").count(), 1, "{text:?}");
     }
 
     // paste() keys off live terminal state: markers go to the child only
@@ -2650,5 +3073,248 @@ mod tests {
             .image_placement(0, CELL_W, CELL_H)
             .expect("back in view");
         assert_eq!(placement.geometry.y, 0.0);
+    }
+
+    /// Registers `cp=100000` as the smallest `glyf`, one contour with one
+    /// point, at `upm`.
+    #[cfg(feature = "graphics")]
+    fn register_glyf(surface: &Surface, upm: u16) {
+        surface.inject_output(
+            format!("\x1b_25a1;r;cp=100000;reply=0;upm={upm};AAEAAAAAAAAAAAAAAAABAAAAAA==\x1b\\")
+                .as_bytes(),
+        );
+    }
+
+    // A delegate that draws no glyphs leaves Glyph Protocol off: nothing
+    // a program registers is kept or bound to its text.
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_needs_the_delegate_to_opt_in() {
+        let surface = quiet_surface(80, 24);
+        let mut state = RenderState::new(&surface);
+        register_glyf(&surface, 1000);
+        surface.inject_output("\u{100000}".as_bytes());
+        state.update();
+        let cell = *state.square(0, 0).unwrap();
+        assert_eq!(state.glyph_version(&cell), None);
+        assert!(surface.glyph(0).is_none());
+        assert!(!surface.glyph_query_reply(false));
+    }
+
+    #[cfg(feature = "graphics")]
+    struct GlyphHost(Mutex<Vec<u32>>);
+
+    #[cfg(feature = "graphics")]
+    impl SurfaceDelegate for GlyphHost {
+        fn wakeup(&self, _surface: SurfaceId) {}
+        fn glyph_formats(&self) -> &'static [GlyphFormat] {
+            &[GlyphFormat::Glyf]
+        }
+        fn glyph_query(&self, _surface: SurfaceId, cp: u32) {
+            self.0.lock().unwrap().push(cp);
+        }
+    }
+
+    // Each cell draws the registration it was printed with; text printed
+    // before a registration draws as text.
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_cells_keep_the_registration_they_were_printed_with() {
+        let engine = Engine::new(Arc::new(GlyphHost(Mutex::new(Vec::new()))));
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "sleep 300".into()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+        let mut state = RenderState::new(&surface);
+        surface.inject_output("\u{100000}".as_bytes());
+        register_glyf(&surface, 1000);
+        surface.inject_output("\u{100000}".as_bytes());
+        register_glyf(&surface, 2048);
+        surface.inject_output("\u{100000}".as_bytes());
+        state.update();
+        let version = |col| {
+            let cell = *state.square(0, col).unwrap();
+            state.glyph_version(&cell)
+        };
+        assert_eq!(version(0), None);
+        let (first, second) = (version(1).unwrap(), version(2).unwrap());
+        assert_ne!(first, second);
+        assert_eq!(surface.glyph(first).unwrap().upm, 1000);
+        assert_eq!(surface.glyph(second).unwrap().upm, 2048);
+    }
+
+    // The host draws `glyf` alone, so that is all programs are offered,
+    // and its answer to a query reaches the program ahead of the replies
+    // made after the query.
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_query_answers_keep_request_order() {
+        let delegate = Arc::new(GlyphHost(Mutex::new(Vec::new())));
+        let engine = Engine::new(delegate.clone());
+        // The child shows the replies it is sent.
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "stty raw -echo; printf READY; cat -v".into()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn cat");
+        let shown = |text: &str| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !surface.dump().contains(text) {
+                assert!(
+                    Instant::now() < deadline,
+                    "no {text:?} in {:?}",
+                    surface.dump()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        shown("READY");
+
+        register_glyf(&surface, 1000);
+        surface.inject_output(b"\x1b_25a1;q;cp=100000\x1b\\\x1b_25a1;s\x1b\\");
+        assert_eq!(*delegate.0.lock().unwrap(), [0x100000]);
+        // The `s` reply waits behind the unanswered query.
+        {
+            let held = surface.replies.held.lock().unwrap();
+            assert_eq!(held.len(), 2);
+            assert!(matches!(held[0], Held::Query(0x100000)));
+            assert!(matches!(held[1], Held::Reply(_)));
+        }
+        assert!(surface.glyph_query_reply(false));
+        assert!(!surface.glyph_query_reply(false), "one answer per query");
+        shown("q;cp=100000;status=glossary^[\\^[_25a1;s;fmt=glyf^[\\");
+    }
+
+    // A host whose font lookup is cheap answers inside the callback.
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_query_can_be_answered_from_the_callback() {
+        struct EagerHost(std::sync::OnceLock<std::sync::Weak<Surface>>);
+        impl SurfaceDelegate for EagerHost {
+            fn wakeup(&self, _surface: SurfaceId) {}
+            fn glyph_formats(&self) -> &'static [GlyphFormat] {
+                &[GlyphFormat::Vg]
+            }
+            fn glyph_query(&self, _surface: SurfaceId, _cp: u32) {
+                let surface = self.0.get().and_then(std::sync::Weak::upgrade);
+                assert!(surface.expect("surface").glyph_query_reply(true));
+            }
+        }
+        let delegate = Arc::new(EagerHost(std::sync::OnceLock::new()));
+        let engine = Engine::new(delegate.clone());
+        let surface = Arc::new(
+            engine
+                .create_surface(&SurfaceDesc {
+                    shell: Some("/bin/sh".into()),
+                    args: vec![
+                        "-c".into(),
+                        "stty raw -echo; printf READY; cat -v".into(),
+                    ],
+                    ..SurfaceDesc::default()
+                })
+                .expect("spawn cat"),
+        );
+        let _ = delegate.0.set(Arc::downgrade(&surface));
+        let shown = |text: &str| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !surface.dump().contains(text) {
+                assert!(
+                    Instant::now() < deadline,
+                    "no {text:?} in {:?}",
+                    surface.dump()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        shown("READY");
+        surface.inject_output(b"\x1b_25a1;q;cp=e0a0\x1b\\\x1b_25a1;s\x1b\\");
+        shown("q;cp=e0a0;status=system^[\\^[_25a1;s;fmt=vg^[\\");
+    }
+
+    /// A pty pair: the main (master) and sub (slave) ends.
+    fn openpty() -> (std::os::fd::OwnedFd, std::fs::File) {
+        use std::os::fd::FromRawFd;
+        let (mut main, mut sub) = (0, 0);
+        let opened = unsafe {
+            libc::openpty(
+                &mut main,
+                &mut sub,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0);
+        unsafe {
+            (
+                std::os::fd::OwnedFd::from_raw_fd(main),
+                std::fs::File::from_raw_fd(sub),
+            )
+        }
+    }
+
+    struct ClosingDelegate(std::sync::atomic::AtomicBool);
+
+    impl SurfaceDelegate for ClosingDelegate {
+        fn wakeup(&self, _surface: SurfaceId) {}
+        fn close_surface(&self, _surface: SurfaceId) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // A pty master the host holds drives a surface like a spawned shell;
+    // the test writes from the other side, and closing that side ends
+    // the surface.
+    #[test]
+    fn adopts_an_existing_pty() {
+        use std::io::Write;
+        let delegate =
+            Arc::new(ClosingDelegate(std::sync::atomic::AtomicBool::new(false)));
+        let engine = Engine::new(delegate.clone());
+        let (main, mut sub) = openpty();
+        let surface = engine
+            .adopt_surface(&SurfaceDesc::default(), main)
+            .expect("adopt the pty");
+        assert_eq!(surface.child_pid(), 0);
+        let mut state = RenderState::new(&surface);
+
+        sub.write_all(b"from the other side").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            state.update();
+            if (0..state.lines())
+                .any(|i| state.text_row(i).contains("from the other side"))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the output never reached the grid"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(sub);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !delegate.0.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the surface did not close");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn adopting_refuses_what_is_not_a_pty_master() {
+        let engine = Engine::new(Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        }));
+        let (read_end, _write_end) = std::io::pipe().unwrap();
+        assert!(engine
+            .adopt_surface(&SurfaceDesc::default(), read_end.into())
+            .is_err());
     }
 }

@@ -22,6 +22,7 @@ use rio_window::event::{
 use rio_window::event_loop::ActiveEventLoop;
 use rio_window::event_loop::ControlFlow;
 use rio_window::event_loop::{DeviceEvents, EventLoop};
+use rio_window::notification::Notification;
 #[cfg(target_os = "macos")]
 use rio_window::platform::macos::ActiveEventLoopExtMacOS;
 #[cfg(target_os = "macos")]
@@ -113,7 +114,7 @@ impl Application<'_> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         event_loop.set_confirm_before_quit(config.confirm_before_quit);
 
-        rio_notifier::request_authorization();
+        rio_window::notification::request_permission();
 
         Application {
             title_tracks_size: title_tracks_size(&config),
@@ -189,7 +190,12 @@ impl Application<'_> {
     }
 
     fn handle_desktop_notification(&self, title: &str, body: &str) {
-        rio_notifier::send_notification(title, body);
+        let title = if title.is_empty() { "Rio" } else { title };
+        Notification::new(title)
+            .with_body(body)
+            .with_app_name("Rio")
+            .with_icon("rio")
+            .show();
     }
 
     /// BEL from `route_id`: the audio bell, and the tab indicator when
@@ -201,13 +207,7 @@ impl Application<'_> {
 
         if self.config.bell.tab_indicator {
             if let Some(route) = self.router.routes.get_mut(&window_id) {
-                let focused = route.window.is_focused;
-                if route
-                    .window
-                    .screen
-                    .context_manager
-                    .ring_bell(route_id, focused)
-                {
+                if route.window.screen.context_manager.ring_bell(route_id) {
                     route.request_overlay_redraw();
                 }
             }
@@ -808,21 +808,50 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         .glyph_registry_for(route_id)
                         .is_some_and(|r| r.contains(cp));
                     let in_system = library.covers_codepoint(cp);
-                    let status = match (in_glossary, in_system) {
-                        (true, true) => QueryStatus::Both,
-                        (true, false) => QueryStatus::Glossary,
-                        (false, true) => QueryStatus::System,
-                        (false, false) => QueryStatus::Free,
-                    };
+                    let status = QueryStatus::new(in_glossary, in_system);
                     let resp = format_query_response(cp, status);
+                    // Any tab, like PtyWrite: a query from a pane in a
+                    // background tab still needs its reply (§5.5).
                     if let Some(item) = route
                         .window
                         .screen
                         .context_manager
-                        .current_grid_mut()
                         .get_by_route_id(route_id)
                     {
-                        item.context_mut().messenger.send_bytes(resp.into_bytes());
+                        item.context_mut().messenger.send_reply(resp.into_bytes());
+                    }
+                }
+            }
+            RioEventType::Rio(RioEvent::GlyphProtocolGraphemeQuery {
+                route_id,
+                cps,
+                one_cell,
+            }) => {
+                if let Some(route) = self.router.routes.get_mut(&window_id) {
+                    use rio_backend::ansi::glyph_protocol::{
+                        format_grapheme_query_response, QueryStatus,
+                    };
+                    // A cluster split across cells never draws as one
+                    // unit, whatever the font does with it.
+                    let status = if one_cell {
+                        let screen = &mut route.window.screen;
+                        let library = screen.sugarloaf.font_library().clone();
+                        screen
+                            .grid_rasterizer
+                            .grapheme_query_status(&cps, &library, route_id)
+                    } else {
+                        QueryStatus::Free
+                    };
+                    let resp = format_grapheme_query_response(&cps, status);
+                    // Any tab, like PtyWrite: a query from a pane in a
+                    // background tab still needs its reply (§5.5).
+                    if let Some(item) = route
+                        .window
+                        .screen
+                        .context_manager
+                        .get_by_route_id(route_id)
+                    {
+                        item.context_mut().messenger.send_reply(resp.into_bytes());
                     }
                 }
             }
@@ -1038,19 +1067,26 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     // that never received a focus event yet (created in
                     // the background) must not have OSC 52 silently
                     // dropped by an is_focused that never initialized.
-                    if route.window.is_focused || !route.window.focus_seen {
-                        let text = format(clipboard.get(clipboard_type).as_str());
-                        // Route the paste back to the panel that asked for it
-                        // (OSC 52 reply), not whichever panel happens to be
-                        // focused now.
-                        if let Some(item) = route
-                            .window
-                            .screen
-                            .context_manager
-                            .get_by_route_id(route_id)
-                        {
-                            item.val.messenger.send_bytes(text.into_bytes());
-                        }
+                    // A declined query is still settled, with no bytes:
+                    // the terminal raised its fence when it parsed the
+                    // query, and only the reply lowers it. Sending
+                    // nothing would route every later reply through
+                    // this thread for good.
+                    let text = if route.window.is_focused || !route.window.focus_seen {
+                        format(clipboard.get(clipboard_type).as_str()).into_bytes()
+                    } else {
+                        Vec::new()
+                    };
+                    // Route the paste back to the panel that asked for it
+                    // (OSC 52 reply), not whichever panel happens to be
+                    // focused now.
+                    if let Some(item) = route
+                        .window
+                        .screen
+                        .context_manager
+                        .get_by_route_id(route_id)
+                    {
+                        item.val.messenger.send_reply(text);
                     }
                 }
             }
@@ -1064,18 +1100,43 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     }
                 }
             }
-            RioEventType::Rio(RioEvent::PtyWrite(route_id, text)) => {
+            RioEventType::Rio(RioEvent::FocusReport(route_id, _)) => {
                 if let Some(route) = self.router.routes.get_mut(&window_id) {
-                    // Route reply bytes (CSI / OSC responses) back to the
-                    // PTY of the panel that emitted them, not whichever
-                    // panel happens to be focused.
                     if let Some(item) = route
                         .window
                         .screen
                         .context_manager
                         .get_by_route_id(route_id)
                     {
-                        item.val.messenger.send_bytes(text.into_bytes());
+                        // Read and written under the lock, like the
+                        // context manager's own reports, so a tab switch
+                        // between the program's request and this reply
+                        // cannot leave it with a stale state.
+                        let terminal = item.val.terminal.lock();
+                        item.val
+                            .messenger
+                            .send_write(terminal.focus_report().as_bytes());
+                    }
+                }
+            }
+            RioEventType::Rio(RioEvent::PtyWrite(route_id, text)) => {
+                if let Some(route) = self.router.routes.get_mut(&window_id) {
+                    // Route reply bytes (CSI / OSC responses) back to the
+                    // PTY of the panel that emitted them, not whichever
+                    // panel happens to be focused. A panel with a PTY
+                    // thread writes its replies there; this is reached
+                    // for terminals driven without one, and for the
+                    // replies behind a query only this thread answers,
+                    // which keep their order by taking the same path
+                    // and are passed back as answers, so the terminal
+                    // knows when it has every one of them.
+                    if let Some(item) = route
+                        .window
+                        .screen
+                        .context_manager
+                        .get_by_route_id(route_id)
+                    {
+                        item.val.messenger.send_reply(text.into_bytes());
                     }
                 }
             }
@@ -1091,15 +1152,17 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         let text = format(crate::renderer::utils::terminal_dimensions(
                             &dimension,
                         ));
-                        item.val.messenger.send_bytes(text.into_bytes());
+                        item.val.messenger.send_reply(text.into_bytes());
                     }
                 }
             }
             RioEventType::Rio(RioEvent::ColorRequest(route_id, index, format)) => {
                 if let Some(route) = self.router.routes.get_mut(&window_id) {
-                    // Read the originating panel's terminal colors and
-                    // route the reply back to that same panel — color
-                    // theme overrides via OSC 4 / OSC 10-19 are
+                    // A terminal given the palette answers color queries
+                    // itself with this same precedence; this is reached
+                    // for one without it. Read the originating panel's
+                    // terminal colors and route the reply back to that
+                    // same panel: overrides via OSC 4 / OSC 10-19 are
                     // per-context, so reading from `current()` would
                     // mis-report when the user has focused a different
                     // split mid-flight.
@@ -1113,19 +1176,21 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         return;
                     };
                     let terminal = item.val.terminal.lock();
-                    let color: ColorRgb = match terminal.colors()[index] {
-                        Some(color) => ColorRgb::from_color_arr(color),
+                    let color: Option<ColorRgb> = match terminal.colors()[index] {
+                        Some(color) => Some(ColorRgb::from_color_arr(color)),
                         // Ignore cursor color requests unless it was changed.
                         None if index
                             == crate::crosswords::NamedColor::Cursor as usize =>
                         {
-                            return
+                            None
                         }
-                        None => ColorRgb::from_color_arr(renderer_color),
+                        None => Some(ColorRgb::from_color_arr(renderer_color)),
                     };
                     drop(terminal);
 
-                    item.val.messenger.send_bytes(format(color).into_bytes());
+                    // An ignored query is still settled, with no bytes.
+                    let text = color.map(|c| format(c).into_bytes()).unwrap_or_default();
+                    item.val.messenger.send_reply(text);
                 }
             }
             RioEventType::Rio(RioEvent::CreateWindow) => {
@@ -1442,7 +1507,9 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                             island.cancel_drag();
                         }
                         route.window.screen.renderer.scrollbar.end_drag();
-                        route.window.screen.resize_state = None;
+                        if route.window.screen.context_manager.end_border_drag() {
+                            route.window.winit_window.set_cursor(CursorIcon::Default);
+                        }
                     }
                     return;
                 }
@@ -1493,32 +1560,17 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         let chrome_press = route.window.screen.take_chrome_press();
 
                         if let MouseButton::Left = button {
-                            // Check if clicking on a panel border to start resize
+                            // A press on a panel border starts a divider drag.
                             {
                                 let mx = route.window.screen.mouse.x as f32;
                                 let my = route.window.screen.mouse.y as f32;
-                                let grid =
-                                    route.window.screen.context_manager.current_grid();
-                                if let Some(border) = grid.find_border_at_position(mx, my)
+                                if route
+                                    .window
+                                    .screen
+                                    .context_manager
+                                    .begin_border_drag(mx, my)
+                                    .is_some()
                                 {
-                                    let start_pos = match border.direction {
-                                        crate::layout::BorderDirection::Vertical => mx,
-                                        crate::layout::BorderDirection::Horizontal => my,
-                                    };
-                                    let size_a = grid.get_panel_size(
-                                        border.left_or_top,
-                                        border.direction,
-                                    );
-                                    let size_b = grid.get_panel_size(
-                                        border.right_or_bottom,
-                                        border.direction,
-                                    );
-                                    route.window.screen.resize_state =
-                                        Some(crate::layout::ResizeState {
-                                            border,
-                                            start_pos,
-                                            original_sizes: (size_a, size_b),
-                                        });
                                     return;
                                 }
                             }
@@ -1694,8 +1746,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                             return;
                         }
 
-                        if route.window.screen.resize_state.is_some() {
-                            route.window.screen.resize_state = None;
+                        if route.window.screen.context_manager.end_border_drag() {
                             route.window.winit_window.set_cursor(CursorIcon::Default);
                             return;
                         }
@@ -1941,38 +1992,32 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     return;
                 }
 
-                // Handle panel border resize
-                if route.window.screen.resize_state.is_some() {
-                    let state = route.window.screen.resize_state.unwrap();
-                    let current_pos = match state.border.direction {
-                        crate::layout::BorderDirection::Vertical => x as f32,
-                        crate::layout::BorderDirection::Horizontal => y as f32,
-                    };
-                    let delta = current_pos - state.start_pos;
-                    let border = state.border;
-                    let original_sizes = state.original_sizes;
-                    route
-                        .window
-                        .screen
-                        .context_manager
-                        .current_grid_mut()
-                        .resize_border(
-                            &border,
-                            original_sizes,
-                            delta,
-                            &mut route.window.screen.sugarloaf,
-                        );
-                    // Dragging a split divider displaces panel origins;
-                    // that is layout, not cursor travel.
-                    route.window.screen.renderer.trail_cursor.snap();
-                    let cursor = match border.direction {
-                        crate::layout::BorderDirection::Vertical => CursorIcon::ColResize,
-                        crate::layout::BorderDirection::Horizontal => {
-                            CursorIcon::RowResize
-                        }
-                    };
-                    route.window.winit_window.set_cursor(cursor);
-                    route.window.screen.context_manager.request_render();
+                // A divider drag in progress follows the pointer and
+                // swallows the motion until it ends, whether or not the
+                // grid it moves is the one on screen.
+                if let Some(step) = route
+                    .window
+                    .screen
+                    .context_manager
+                    .drag_border_to(x as f32, y as f32)
+                {
+                    if step.visible {
+                        // Dragging a split divider displaces panel origins;
+                        // that is layout, not cursor travel.
+                        route.window.screen.renderer.trail_cursor.snap();
+                        let cursor = match step.direction {
+                            crate::layout::BorderDirection::Vertical => {
+                                CursorIcon::ColResize
+                            }
+                            crate::layout::BorderDirection::Horizontal => {
+                                CursorIcon::RowResize
+                            }
+                        };
+                        route.window.winit_window.set_cursor(cursor);
+                        route.window.screen.context_manager.request_render();
+                    } else {
+                        route.window.winit_window.set_cursor(CursorIcon::Default);
+                    }
                     route.request_redraw();
                     return;
                 }
@@ -2278,6 +2323,16 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 let focus_changed = route.window.is_focused != focused;
                 route.window.is_focused = focused;
                 route.window.focus_seen = true;
+
+                // The release of a divider drag never arrives once the
+                // window lost focus, so the drag ends here, button state
+                // included, or the next motion after refocus would read
+                // as a held button.
+                if !focused && route.window.screen.context_manager.end_border_drag() {
+                    route.window.screen.mouse.left_button_state = ElementState::Released;
+                    route.window.screen.mouse.hint_click_latched = None;
+                    route.window.winit_window.set_cursor(CursorIcon::Default);
+                }
 
                 // Focus is a cheap checkpoint to catch backing-scale changes
                 // whose ScaleFactorChanged never arrived (sleep/wake display

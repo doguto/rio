@@ -150,12 +150,35 @@ pub struct ExtrasTable {
     /// (clone, modify, re-alloc).
     lookup: rustc_hash::FxHashMap<crate::crosswords::square::Extras, u16>,
     /// Allocations since the last mark-and-sweep. The table holds
-    /// hyperlink and zero-width data whose slots stay referenced by
-    /// cells until their rows scroll off the ring; without a periodic
+    /// hyperlink, zero-width and Glyph Protocol binding data whose
+    /// slots stay referenced by cells until their rows scroll off the
+    /// ring (the binding sweep, `Crosswords::reclaim_glyphs`, reads the
+    /// survivors); without a periodic
     /// sweep, hyperlink-heavy workloads exhaust the u16 id space and
     /// new hyperlinks silently drop. (Images no longer live here;
     /// placements own them with deterministic cleanup.)
     allocs_since_reclaim: usize,
+    /// Glyph Protocol print cache, kitty's `bound_idx_plus_1`: for each
+    /// registration block codepoint, the version last bound and the
+    /// slot holding extras with only that binding. Printing a block
+    /// codepoint with no other extras then skips building and hashing
+    /// `Extras`. A changed registration is a different version, so a
+    /// miss; ids only change hands in `sweep_unmarked`, which empties
+    /// it. Allocated on the first binding.
+    #[cfg(feature = "graphics")]
+    glyph_only: GlyphOnlyCache,
+}
+
+/// A cache, so not part of what makes two tables equal.
+#[cfg(feature = "graphics")]
+#[derive(Clone, Debug, Default)]
+struct GlyphOnlyCache(Vec<(u32, crate::crosswords::square::ExtrasId)>);
+
+#[cfg(feature = "graphics")]
+impl PartialEq for GlyphOnlyCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// One `reclaim_extras` mark-and-sweep per this many allocations. The
@@ -173,7 +196,51 @@ impl ExtrasTable {
             free: Vec::new(),
             lookup: rustc_hash::FxHashMap::default(),
             allocs_since_reclaim: 0,
+            #[cfg(feature = "graphics")]
+            glyph_only: GlyphOnlyCache::default(),
         }
+    }
+
+    /// The slot of extras holding only a binding of block codepoint
+    /// `cp` to `version`, if the print cache has it.
+    #[cfg(feature = "graphics")]
+    #[inline]
+    pub fn glyph_only(
+        &self,
+        cp: u32,
+        version: u32,
+    ) -> Option<crate::crosswords::square::ExtrasId> {
+        let slot =
+            cp.checked_sub(rio_graphics::glyph_namespace::REGISTRATION_BLOCK_START)?;
+        match self.glyph_only.0.get(slot as usize) {
+            Some(&(v, id)) if id != 0 && v == version => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Remember `id` as the slot of extras holding only a binding of
+    /// block codepoint `cp` to `version`.
+    #[cfg(feature = "graphics")]
+    pub fn set_glyph_only(
+        &mut self,
+        cp: u32,
+        version: u32,
+        id: crate::crosswords::square::ExtrasId,
+    ) {
+        use rio_graphics::glyph_namespace::{
+            GLOSSARY_CAPACITY, REGISTRATION_BLOCK_START,
+        };
+        let Some(slot) = cp.checked_sub(REGISTRATION_BLOCK_START) else {
+            return;
+        };
+        if slot as usize >= GLOSSARY_CAPACITY {
+            return;
+        }
+        let cache = &mut self.glyph_only.0;
+        if cache.is_empty() {
+            *cache = vec![(0, 0); GLOSSARY_CAPACITY];
+        }
+        cache[slot as usize] = (version, id);
     }
 
     pub fn get(
@@ -229,6 +296,9 @@ impl ExtrasTable {
     /// Resets the reclaim cadence, matching `StyleSet::sweep_unmarked`.
     pub fn sweep_unmarked(&mut self, live: &[u64]) {
         self.allocs_since_reclaim = 0;
+        // Freed ids are reused for other extras.
+        #[cfg(feature = "graphics")]
+        self.glyph_only.0.fill((0, 0));
         for id in 1..self.slots.len() {
             let marked = live[id / 64] & (1 << (id % 64)) != 0;
             if !marked && self.slots[id].is_some() {
@@ -238,6 +308,14 @@ impl ExtrasTable {
                 self.free.push(id as u16);
             }
         }
+    }
+
+    /// The Glyph Protocol registrations live slots are bound to: after
+    /// a sweep, exactly the ones some cell on this grid still shows.
+    pub fn glyph_versions(&self) -> impl Iterator<Item = u32> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.as_ref().and_then(|extras| extras.glyph))
     }
 
     // NOTE: there is deliberately no per-slot `free()`. Slots are
@@ -728,10 +806,17 @@ impl Grid<Square> {
             out.resize(src.inner.len(), Style::default());
             return;
         }
+        // One lookup per change of style id, one write per cell: a row
+        // is a handful of runs, and the lookup costs more than the write.
+        let mut last_id = None;
+        let mut last_style = Style::default();
         out.extend(src.inner.iter().map(|sq| {
-            sq.style_id_checked()
-                .map(|id| self.style_set.get(id))
-                .unwrap_or_default()
+            let id = sq.style_id_checked();
+            if id != last_id {
+                last_id = id;
+                last_style = id.map(|id| self.style_set.get(id)).unwrap_or_default();
+            }
+            last_style
         }));
     }
 
@@ -1061,37 +1146,49 @@ impl<'a, T> GridIterator<'a, T> {
 impl<'a, T> Iterator for GridIterator<'a, T> {
     type Item = Indexed<&'a T>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         // Stop once we've reached the end of the grid.
         if self.current >= self.end {
             return None;
         }
 
-        match self.current {
-            Pos { col, .. } if col == self.grid.last_column() => {
-                self.current.col = Column(0);
-                self.current.row += 1;
-            }
-            _ => self.current.col += Column(1),
+        // One compare and one row lookup per cell: this walk is the
+        // regex search's inner loop. A row ends at the grid's last
+        // column; rows are never shorter than the width today, and a
+        // position past a row's end ends the walk like any stale one.
+        // The row above the grid, where `display_iter` starts, enters
+        // it at its first cell.
+        if self.current.col == self.grid.last_column() {
+            self.current.col = Column(0);
+            self.current.row += 1;
+        } else {
+            self.current.col += Column(1);
         }
 
-        // Guard both axes before indexing (#1713): positions can be
-        // stale relative to the live grid (resize between capture and
-        // use), and history rows keep their old length across column
-        // growth. Ending the iteration beats panicking.
+        self.cell_at(self.current)
+    }
+}
+
+impl<'a, T> GridIterator<'a, T> {
+    /// The cell at `pos`, or `None` when `pos` is past the live grid.
+    /// Positions can be stale relative to the grid (#1713: a resize
+    /// between capture and use), and the column guard also covers a
+    /// row that is somehow shorter than the width, which no resize
+    /// path leaves behind today. Ending the iteration beats panicking.
+    #[inline]
+    fn cell_at(&self, pos: Pos) -> Option<Indexed<&'a T>> {
         let screen_lines = self.grid.screen_lines() as i32;
-        let history = (self.grid.total_lines() - self.grid.screen_lines()) as i32;
-        if self.current.row.0 >= screen_lines || self.current.row.0 < -history {
+        if pos.row.0 >= screen_lines || pos.row < self.grid.topmost_line() {
             return None;
         }
-        let row = &self.grid[self.current.row];
-        if self.current.col.0 >= row.len() {
+        let row = &self.grid[pos.row];
+        if pos.col.0 >= row.len() {
             return None;
         }
-
         Some(Indexed {
-            square: &self.grid[self.current],
-            pos: self.current,
+            square: &row[pos.col],
+            pos,
         })
     }
 }
@@ -1102,6 +1199,7 @@ pub trait BidirectionalIterator: Iterator {
 }
 
 impl<T> BidirectionalIterator for GridIterator<'_, T> {
+    #[inline]
     fn prev(&mut self) -> Option<Self::Item> {
         let topmost_line = self.grid.topmost_line();
         let last_column = self.grid.last_column();
@@ -1113,15 +1211,20 @@ impl<T> BidirectionalIterator for GridIterator<'_, T> {
 
         match self.current {
             Pos { col: Column(0), .. } => {
-                self.current.col = last_column;
                 self.current.row -= 1;
+                // A shorter previous row is entered at its real end,
+                // so a backwards walk does not stop at a row boundary.
+                self.current.col = last_column;
+                if self.current.row >= topmost_line
+                    && self.current.row.0 < self.grid.screen_lines() as i32
+                {
+                    let len = self.grid[self.current.row].len();
+                    self.current.col = min(last_column, Column(len.saturating_sub(1)));
+                }
             }
             _ => self.current.col -= Column(1),
         }
 
-        Some(Indexed {
-            square: &self.grid[self.current],
-            pos: self.current,
-        })
+        self.cell_at(self.current)
     }
 }

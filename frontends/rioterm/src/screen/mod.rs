@@ -82,6 +82,10 @@ pub struct Screen<'screen> {
     /// be rebuilt when the composition moves or ends even when
     /// terminal damage reports nothing.
     last_preedit_row: Option<usize>,
+    /// The search match focused on the last frame, so the rows of the
+    /// one it moves away from and the one it moves to are marked for
+    /// the snapshot; the focus paints over rows without changing them.
+    last_focused_match: Option<rio_backend::crosswords::search::Match>,
     last_ime_cursor_pos: Option<(f32, f32, f32)>,
     hints_config: Vec<std::rc::Rc<rio_backend::config::hints::Hint>>,
     /// Hint regexes compiled on first use, keyed by pattern. Hover
@@ -97,7 +101,6 @@ pub struct Screen<'screen> {
     /// link is skippable, so text changing under a shown underline
     /// still refreshes it. Reset on wheel scroll and highlight clears.
     last_hint_probe: Option<(Pos, rio_window::keyboard::ModifiersState)>,
-    pub resize_state: Option<crate::layout::ResizeState>,
     #[cfg(target_os = "macos")]
     pub allow_manual_dragging: bool,
     last_chrome_press: Option<ChromePress>,
@@ -263,6 +266,7 @@ impl Screen<'_> {
             keyboard: config.keyboard.clone(),
             scrollback_history_limit: config.scrollback_history_limit,
             grapheme_clustering: config.grapheme_clustering,
+            colors: rio_backend::config::colors::term::List::from(&config.colors),
         };
 
         let rich_text_id = next_rich_text_id();
@@ -303,7 +307,6 @@ impl Screen<'_> {
             (&cursor, config.cursor.blinking),
             event_proxy,
             window_id.into(),
-            0,
             rich_text_id,
             context_manager_config,
             context_dimension,
@@ -341,13 +344,13 @@ impl Screen<'_> {
             context_manager,
             ime: crate::ime::Ime::new(),
             last_preedit_row: None,
+            last_focused_match: None,
             sugarloaf,
             mouse: Mouse::new(config.scroll.multiplier, config.scroll.divider),
             touchpurpose: TouchPurpose::default(),
             renderer,
             bindings,
             last_ime_cursor_pos: None,
-            resize_state: None,
             #[cfg(target_os = "macos")]
             allow_manual_dragging: config.navigation.is_enabled(),
             last_chrome_press: None,
@@ -407,7 +410,7 @@ impl Screen<'_> {
     /// restore visibility after a mid-composition scroll.
     ///
     /// Selection follows what the equivalent plain typing does: plain
-    /// input drops it (`send_bytes`), search typing drops it only
+    /// input drops it (`send_write`), search typing drops it only
     /// outside vi mode (`search_input` keeps a vi visual selection).
     pub fn set_ime_preedit(&mut self, preedit: Option<crate::ime::Preedit>) -> bool {
         let composing = preedit.is_some();
@@ -553,6 +556,15 @@ impl Screen<'_> {
         let was_focused = self.renderer.is_window_focused;
         self.renderer = Renderer::new(config);
         self.renderer.is_window_focused = was_focused;
+        // Every terminal answers color queries from the palette; give
+        // them the new one.
+        let colors = rio_backend::config::colors::term::List::from(&config.colors);
+        self.context_manager.config.colors = colors;
+        for grid in self.context_manager.contexts_mut() {
+            for item in grid.contexts_mut().values_mut() {
+                item.val.terminal.lock().set_default_colors(colors);
+            }
+        }
         if let Some(mut island) = old_island {
             island.update_colors(config.colors.tabs, config.colors.tabs_active);
             island.max_tab_width = config.navigation.max_tab_width;
@@ -583,13 +595,20 @@ impl Screen<'_> {
                 current_context.dimension.line_height = config.line_height;
             }
 
-            context_grid.update_dimensions(&mut self.sugarloaf);
+            context_grid.update_dimensions(&self.sugarloaf);
 
             for current_context in context_grid.contexts_mut().values_mut() {
                 let current_context = current_context.context_mut();
                 let mut terminal = current_context.terminal.lock();
                 current_context.renderable_content =
                     RenderableContent::from_cursor_config(&config.cursor);
+                // The relayout above marked the pane dirty on the content
+                // just replaced; mark the new one, or an idle terminal in
+                // a background split keeps presenting the old metrics.
+                current_context
+                    .renderable_content
+                    .pending_update
+                    .set_dirty();
                 let shape = config.cursor.shape;
                 terminal.cursor_shape = shape;
                 terminal.default_cursor_shape = shape;
@@ -623,8 +642,6 @@ impl Screen<'_> {
         } else {
             self.sugarloaf.clear_background_image();
         }
-
-        self.resize_all_contexts();
     }
 
     #[inline]
@@ -651,10 +668,9 @@ impl Screen<'_> {
 
         self.context_manager
             .current_grid_mut()
-            .update_dimensions(&mut self.sugarloaf);
+            .update_dimensions(&self.sugarloaf);
 
         self.mark_dirty();
-        self.resize_all_contexts();
         self.refresh_titles();
         // Reflowed cursor displacement is layout, not travel.
         self.renderer.trail_cursor.snap();
@@ -675,8 +691,7 @@ impl Screen<'_> {
         let width = new_size.width as f32;
         let height = new_size.height as f32;
 
-        self.context_manager
-            .resize_all_grids(width, height, &mut self.sugarloaf);
+        self.context_manager.resize_all_grids(width, height);
 
         // A resize reflows the cursor; that displacement is layout,
         // not travel, and must not animate a smear.
@@ -742,38 +757,19 @@ impl Screen<'_> {
                     .set_terminal_damage(rio_backend::event::TerminalDamage::Full);
             }
 
-            context_grid.update_dimensions(&mut self.sugarloaf);
+            context_grid.update_dimensions(&self.sugarloaf);
         }
 
         let width = new_size.width as f32;
         let height = new_size.height as f32;
 
-        self.context_manager
-            .resize_all_grids(width, height, &mut self.sugarloaf);
+        self.context_manager.resize_all_grids(width, height);
         self.refresh_titles();
         self.mark_dirty();
         // Rescaled cursor displacement is layout, not travel.
         self.renderer.trail_cursor.snap();
 
         self
-    }
-
-    #[inline]
-    pub fn resize_all_contexts(&mut self) {
-        // whenever a resize update happens: it will stored in
-        // the next layout, so once the messenger.send_resize triggers
-        // the wakeup from pty it will also trigger a sugarloaf.render()
-        // and then eventually a render with the new layout computation.
-        for context_grid in self.context_manager.contexts_mut() {
-            for context in context_grid.contexts_mut().values_mut() {
-                let ctx = context.context_mut();
-                let mut terminal = ctx.terminal.lock();
-                terminal.resize::<ContextDimension>(ctx.dimension);
-                drop(terminal);
-                let winsize = crate::renderer::utils::terminal_dimensions(&ctx.dimension);
-                let _ = ctx.messenger.send_resize(winsize);
-            }
-        }
     }
 
     #[inline]
@@ -1283,12 +1279,10 @@ impl Screen<'_> {
                         self.split_down();
                     }
                     Act::MoveDividerUp => {
-                        // User wants divider to move up visually, which means expanding the bottom split
-                        self.move_divider_down();
+                        self.move_divider_up();
                     }
                     Act::MoveDividerDown => {
-                        // User wants divider to move down visually, which means expanding the top split
-                        self.move_divider_up();
+                        self.move_divider_down();
                     }
                     Act::MoveDividerLeft => {
                         self.move_divider_left();
@@ -1625,12 +1619,8 @@ impl Screen<'_> {
             + self.renderer.island.as_ref().map_or(0.0, |i| i.height());
         let _ = config.margin.left;
         let rich_text_id = next_rich_text_id();
-        self.context_manager.split_from_config(
-            rich_text_id,
-            false,
-            config,
-            &mut self.sugarloaf,
-        );
+        self.context_manager
+            .split_from_config(rich_text_id, false, config);
 
         self.refresh_titles();
         self.mark_dirty();
@@ -1638,8 +1628,7 @@ impl Screen<'_> {
 
     pub fn split_right(&mut self) {
         let rich_text_id = next_rich_text_id();
-        self.context_manager
-            .split(rich_text_id, false, &mut self.sugarloaf);
+        self.context_manager.split(rich_text_id, false);
 
         self.refresh_titles();
         self.mark_dirty();
@@ -1647,19 +1636,15 @@ impl Screen<'_> {
 
     pub fn split_down(&mut self) {
         let rich_text_id = next_rich_text_id();
-        self.context_manager
-            .split(rich_text_id, true, &mut self.sugarloaf);
+        self.context_manager.split(rich_text_id, true);
 
         self.refresh_titles();
         self.mark_dirty();
     }
 
     pub fn move_divider_up(&mut self) {
-        let amount = 20.0; // Default movement amount
-        if self
-            .context_manager
-            .move_divider_up(amount, &mut self.sugarloaf)
-        {
+        let amount = 20.0; // logical pixels per keypress
+        if self.context_manager.move_divider_up(amount) {
             self.mark_dirty();
             // Divider displacement is layout, not cursor travel.
             self.renderer.trail_cursor.snap();
@@ -1667,11 +1652,8 @@ impl Screen<'_> {
     }
 
     pub fn move_divider_down(&mut self) {
-        let amount = 20.0; // Default movement amount
-        if self
-            .context_manager
-            .move_divider_down(amount, &mut self.sugarloaf)
-        {
+        let amount = 20.0; // logical pixels per keypress
+        if self.context_manager.move_divider_down(amount) {
             self.mark_dirty();
             // Divider displacement is layout, not cursor travel.
             self.renderer.trail_cursor.snap();
@@ -1679,11 +1661,8 @@ impl Screen<'_> {
     }
 
     pub fn move_divider_left(&mut self) {
-        let amount = 40.0; // Default movement amount
-        if self
-            .context_manager
-            .move_divider_left(amount, &mut self.sugarloaf)
-        {
+        let amount = 40.0; // logical pixels per keypress
+        if self.context_manager.move_divider_left(amount) {
             self.mark_dirty();
             // Divider displacement is layout, not cursor travel.
             self.renderer.trail_cursor.snap();
@@ -1691,11 +1670,8 @@ impl Screen<'_> {
     }
 
     pub fn move_divider_right(&mut self) {
-        let amount = 40.0; // Default movement amount
-        if self
-            .context_manager
-            .move_divider_right(amount, &mut self.sugarloaf)
-        {
+        let amount = 40.0; // logical pixels per keypress
+        if self.context_manager.move_divider_right(amount) {
             self.mark_dirty();
             // Divider displacement is layout, not cursor travel.
             self.renderer.trail_cursor.snap();
@@ -1714,8 +1690,7 @@ impl Screen<'_> {
         // Update the old tab's rich text positions to reflect the new margin
         // (on Linux/Windows when hide_if_single transitions from hidden to visible)
         #[cfg(not(target_os = "macos"))]
-        self.context_manager.contexts_mut()[old_index]
-            .update_dimensions(&mut self.sugarloaf);
+        self.context_manager.contexts_mut()[old_index].update_dimensions(&self.sugarloaf);
 
         // Allocate panel id; the layout pass handles positioning via
         // `ContextDimension` once the new tab's grid is built.
@@ -1764,7 +1739,7 @@ impl Screen<'_> {
                 self.resize_top_or_bottom_line(1);
                 self.context_manager
                     .current_grid_mut()
-                    .update_dimensions(&mut self.sugarloaf);
+                    .update_dimensions(&self.sugarloaf);
                 self.mark_dirty();
             }
             return;
@@ -1814,7 +1789,7 @@ impl Screen<'_> {
                 scaled_bottom,
                 margin.left,
             ));
-            context_grid.update_dimensions(&mut self.sugarloaf);
+            context_grid.update_dimensions(&self.sugarloaf);
         }
 
         // The tab strip appearing or vanishing shifts every panel;
@@ -2140,45 +2115,46 @@ impl Screen<'_> {
                 return false;
             }
 
-            // Mark the hint range as damaged so it gets re-rendered.
-            //
-            // Two damage signals are required:
-            // * Terminal-side: `update_selection_damage` marks the affected
-            // lines so the partial render path knows what to redraw.
-            // * Renderer-side: `pending_update.set_terminal_damage(Full)`
-            // ensures the render loop doesn't early-exit on
-            // `!pending_update.is_dirty()`
+            // The highlight paints over rows without changing them, so
+            // the rows of the previous highlight and of this one are
+            // marked for the next snapshot: that both copies them and
+            // makes the frame a partial one.
             {
                 let mut terminal = current.terminal.lock();
-                let display_offset = terminal.display_offset();
-
-                let hint_range = rio_backend::selection::SelectionRange::new(
+                if let Some(old) = &current.renderable_content.highlighted_hint {
+                    terminal.damage_range_rows(
+                        &rio_backend::selection::SelectionRange::new(
+                            old.start, old.end, false,
+                        ),
+                    );
+                }
+                terminal.damage_range_rows(&rio_backend::selection::SelectionRange::new(
                     hint_match.start,
                     hint_match.end,
                     false,
-                );
-                terminal.update_selection_damage(Some(hint_range), display_offset);
+                ));
             }
 
             current
                 .renderable_content
                 .pending_update
-                .set_terminal_damage(rio_backend::event::TerminalDamage::Full);
+                .set_terminal_damage(rio_backend::event::TerminalDamage::Partial);
             current.renderable_content.highlighted_hint = Some(hint_match);
             true
         } else {
-            if current.renderable_content.highlighted_hint.is_some() {
+            if let Some(old) = &current.renderable_content.highlighted_hint {
                 let mut terminal = current.terminal.lock();
-                let display_offset = terminal.display_offset();
-                terminal.update_selection_damage(None, display_offset);
+                terminal.damage_range_rows(&rio_backend::selection::SelectionRange::new(
+                    old.start, old.end, false,
+                ));
             }
 
-            // Force a render so the previously-highlighted line clears.
+            // A render so the previously highlighted rows clear.
             if had_highlight {
                 current
                     .renderable_content
                     .pending_update
-                    .set_terminal_damage(rio_backend::event::TerminalDamage::Full);
+                    .set_terminal_damage(rio_backend::event::TerminalDamage::Partial);
             }
             current.renderable_content.highlighted_hint = None;
             had_highlight
@@ -2194,10 +2170,16 @@ impl Screen<'_> {
         let current = self.context_manager.current_mut();
         let had_highlight = current.renderable_content.highlighted_hint.is_some();
 
-        if had_highlight {
+        if let Some(old) = &current.renderable_content.highlighted_hint {
             let mut terminal = current.terminal.lock();
-            let display_offset = terminal.display_offset();
-            terminal.update_selection_damage(None, display_offset);
+            terminal.damage_range_rows(&rio_backend::selection::SelectionRange::new(
+                old.start, old.end, false,
+            ));
+            drop(terminal);
+            current
+                .renderable_content
+                .pending_update
+                .set_terminal_damage(rio_backend::event::TerminalDamage::Partial);
         }
 
         current.renderable_content.highlighted_hint = None;
@@ -3595,15 +3577,9 @@ impl Screen<'_> {
             self.mouse.left_button_state = ElementState::Released;
         }
 
-        if self.get_mode().contains(Mode::FOCUS_IN_OUT) {
-            let chr = if is_focused { "I" } else { "O" };
-
-            let msg = format!("\x1b[{chr}");
-            self.ctx_mut()
-                .current_mut()
-                .messenger
-                .send_write(msg.into_bytes());
-        }
+        // Which pane, if any, is focused from a program's view is the
+        // context manager's call: it also changes on tab and split switches.
+        self.context_manager.set_window_focus(is_focused);
     }
 
     #[inline]
@@ -3898,12 +3874,46 @@ impl Screen<'_> {
         }
 
         if is_search_active {
-            // Force invalidation for search with full damage
-            self.context_manager
-                .current_mut()
+            // The matches are found again every frame while searching,
+            // and the rows whose highlight changed are marked before the
+            // snapshot copies them; the panel only has to enter the
+            // render path. The focused match lives on the screen, so
+            // its rows are marked here when it moves.
+            let focused = self.search_state.focused_match.clone();
+            let current = self.context_manager.current_mut();
+            if focused != self.last_focused_match {
+                let mut terminal = current.terminal.lock();
+                for regex_match in self.last_focused_match.iter().chain(focused.iter()) {
+                    terminal.damage_range_rows(
+                        &rio_backend::selection::SelectionRange::new(
+                            *regex_match.start(),
+                            *regex_match.end(),
+                            false,
+                        ),
+                    );
+                }
+                drop(terminal);
+                current
+                    .renderable_content
+                    .pending_update
+                    .set_terminal_damage(rio_backend::event::TerminalDamage::Partial);
+                self.last_focused_match = focused;
+            }
+            current.renderable_content.pending_update.set_dirty();
+        } else if let Some(last) = self.last_focused_match.take() {
+            // The search ended: the focus is gone from its rows.
+            let current = self.context_manager.current_mut();
+            let mut terminal = current.terminal.lock();
+            terminal.damage_range_rows(&rio_backend::selection::SelectionRange::new(
+                *last.start(),
+                *last.end(),
+                false,
+            ));
+            drop(terminal);
+            current
                 .renderable_content
                 .pending_update
-                .set_terminal_damage(rio_backend::event::TerminalDamage::Full);
+                .set_terminal_damage(rio_backend::event::TerminalDamage::Partial);
         }
 
         let search_dfas = if is_search_active {
@@ -4127,6 +4137,19 @@ impl Screen<'_> {
                 // and put them back at the end of the render pass so
                 // the next frame's `Renderer::run` resumes the same
                 // allocations.
+                // The row the cursor left and the row it is on shape
+                // differently when the cursor cell is a run of its own.
+                // Neither changed, so they are marked here from the
+                // rows already held instead of copied again, and a
+                // frame that was only a cursor move becomes a partial
+                // one so the emit loop rebuilds them.
+                let cursor = &ctx.renderable_content.cursor.state;
+                let shaped_cursor = (self.renderer.cursor_shaping_break
+                    && cursor.is_visible()
+                    && cursor.content != rio_backend::ansi::CursorShape::Hidden)
+                    .then_some((cursor.pos.row.0 as u16, cursor.pos.col.0 as u16));
+                let cursor_rows_marked =
+                    ctx.renderable_content.mark_cursor_rows(shaped_cursor);
                 let visible_rows =
                     std::mem::take(&mut ctx.renderable_content.visible_rows);
                 let row_styles = std::mem::take(&mut ctx.renderable_content.row_styles);
@@ -4141,6 +4164,16 @@ impl Screen<'_> {
                     &mut ctx.renderable_content.frame_damage,
                     rio_backend::event::TerminalDamage::Noop,
                 );
+                let damage = if cursor_rows_marked
+                    && matches!(
+                        damage,
+                        rio_backend::event::TerminalDamage::Noop
+                            | rio_backend::event::TerminalDamage::CursorOnly
+                    ) {
+                    rio_backend::event::TerminalDamage::Partial
+                } else {
+                    damage
+                };
                 let hint_matches = ctx.renderable_content.hint_matches.clone();
                 let is_active = *key == active_key;
                 // `focused_match` lives on `Screen::search_state` — it's
@@ -4396,7 +4429,8 @@ impl Screen<'_> {
                             preedit_row.as_ref(),
                             &mut bg_scratch,
                         );
-                        let cursor_col_for_row = if p.cursor_visible
+                        let cursor_col_for_row = if renderer_ref.cursor_shaping_break
+                            && p.cursor_visible
                             && (y as u16) == p.cursor_row
                             && p.cursor_shape != rio_backend::ansi::CursorShape::Hidden
                         {
@@ -4440,9 +4474,13 @@ impl Screen<'_> {
                         // atlas-full clear inside `rebuild_row` can
                         // re-set it for the recovery pass below.
                         grid.mark_full_rebuild_done();
+                        // The snapshot's full copy marked every row; clear
+                        // the bits here or the next partial frame rebuilds
+                        // the whole screen again.
                         #[allow(clippy::needless_range_loop)]
                         for y in 0..p.visible_rows.len() {
                             rebuild_row(p, y, grid, rasterizer);
+                            p.visible_rows[y].dirty = false;
                         }
                     }
                     RowsToRebuild::Dirty => {
@@ -4460,7 +4498,6 @@ impl Screen<'_> {
                         }
                     }
                 }
-
                 // The composition is painted into the row's CPU
                 // cells, so its row must rebuild whenever the overlay
                 // exists, moved, or just disappeared — even when
